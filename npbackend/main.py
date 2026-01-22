@@ -1,223 +1,201 @@
-import numpy as np
+import os
+import re
 import datetime
+import asyncio
 from datetime import timedelta
 from contextlib import asynccontextmanager
-from sklearn.cluster import AgglomerativeClustering
-from apscheduler.schedulers.background import BackgroundScheduler
 
+import numpy as np
 from fastapi import FastAPI, BackgroundTasks, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from sklearn.cluster import AgglomerativeClustering
+from bson import ObjectId
+from apscheduler.schedulers.background import BackgroundScheduler
+
+from indic_transliteration import sanscript
+from indic_transliteration.sanscript import transliterate
 
 from database import get_db
 from ai_engine import NepaliAIEngine
 from ingestor import NepaliIngestor
 
-# --- SHARED FUNCTIONS ---
-
-def perform_clustering_logic():
-    db = get_db()
-    ai = NepaliAIEngine()
-    print("--- 🧩 Starting On-Demand Clustering Job ---")
-    
-    # Use UTC now for consistency
-    recent_time = datetime.datetime.utcnow() - timedelta(days=2)
-    articles = list(db.articles.find({
-        "cluster_id": None,
-        "created_at": {"$gte": recent_time}
-    }))
-    
-    if len(articles) < 3:
-        print("⏭️ Not enough new articles to cluster.")
-        return
-
-    vectors = np.array([a['embedding'] for a in articles])
-    
-    model = AgglomerativeClustering(
-        n_clusters=None,
-        distance_threshold=0.25,
-        metric='cosine',
-        linkage='average'
-    )
-    labels = model.fit_predict(vectors)
-    
-    grouped = {}
-    for idx, label in enumerate(labels):
-        if label not in grouped: grouped[label] = []
-        grouped[label].append(articles[idx])
-        
-    clusters_created = 0
-    for label, group in grouped.items():
-        if len(group) < 2: continue
-        
-        group_texts = [a['content'] for a in group if a['content']]
-        summary = ai.summarize_cluster(group_texts)
-        
-        main_img = next((a['image_url'] for a in group if a.get('image_url')), None)
-        main_cat = group[0].get('category', 'General')
-        
-        cluster_doc = {
-            "summary": summary,
-            "title": group[0]['title'],
-            "category": main_cat,
-            "article_count": len(group),
-            "image_url": main_img,
-            "articles": [{"id": str(a['_id']), "title": a['title'], "source": a['source']} for a in group],
-            "created_at": datetime.datetime.utcnow()
-        }
-        
-        res = db.clusters.insert_one(cluster_doc)
-        new_cluster_id = str(res.inserted_id)
-        
-        ids = [a['_id'] for a in group]
-        db.articles.update_many({"_id": {"$in": ids}}, {"$set": {"cluster_id": new_cluster_id}})
-        clusters_created += 1
-
-    print(f"--- ✅ Formed {clusters_created} new Nepali news clusters. ---")
-
-async def on_demand_fetch_and_cluster(query_str: str):
-    db = get_db()
-    ingestor = NepaliIngestor(db)
-    print(f"🚀 On-Demand Fetching for: {query_str}")
-    ingestor.fetch_and_process(query=query_str)
-    perform_clustering_logic()
-
-# --- SCHEDULER SETUP ---
-
 scheduler = BackgroundScheduler()
 
-def trending_refresh_job():
-    print("🌅 Running scheduled trending news refresh...")
+# --- UTILITY: PHONETIC VARIANTS ---
+def generate_phonetic_variants(word: str):
+    word = word.lower().strip()
+    if not word: return []
+    vowel_map = {'a': ['a', 'aa'], 'i': ['i', 'ee', 'y'], 'u': ['u', 'oo'], 'e': ['e', 'ai']}
+    variants = {word}
+    for char, replacements in vowel_map.items():
+        new_variants = set()
+        for variant in variants:
+            if char in variant:
+                for rep in replacements:
+                    new_variants.add(variant.replace(char, rep))
+        variants.update(new_variants)
+    final_set = set()
+    for v in variants:
+        final_set.add(transliterate(v, sanscript.ITRANS, sanscript.DEVANAGARI))
+        final_set.add(v)
+    if 'a' in word and 'aa' not in word:
+        final_set.add(transliterate(word.replace('a', 'aa'), sanscript.ITRANS, sanscript.DEVANAGARI))
+    return list(final_set)
+
+# --- CLUSTERING LOGIC ---
+def perform_clustering_logic():
+    try:
+        db = get_db()
+        ai = NepaliAIEngine()
+        print("--- 🧩 Starting Clustering Process ---")
+        
+        # 1. Fetch recent articles that haven't been clustered yet
+        recent_time = datetime.datetime.utcnow() - timedelta(days=2)
+        articles = list(db.articles.find({"cluster_id": None, "created_at": {"$gte": recent_time}}))
+        
+        if not articles:
+            print("--- ⏭️ No new articles found to cluster. ---")
+            return 0
+
+        # 2. Initialize grouped dictionary (CRITICAL FIX)
+        grouped = {}
+
+        # 3. Handle Clustering
+        if len(articles) < 2:
+            # If there's only 1 article, it becomes its own group
+            grouped[0] = articles
+        else:
+            # Multi-article clustering logic
+            vectors = np.array([a['embedding'] for a in articles])
+            model = AgglomerativeClustering(n_clusters=None, distance_threshold=0.25, metric='cosine', linkage='average')
+            labels = model.fit_predict(vectors)
+            
+            for idx, label in enumerate(labels):
+                grouped.setdefault(label, []).append(articles[idx])
+        
+        clusters_created = 0 
+        for group in grouped.values():
+            # Generate summary (now with the safety fallback from your AI Engine)
+            group_texts = [a.get('content', a.get('title', '')) for a in group]
+            summary = ai.summarize_cluster(group_texts)
+
+            cluster_doc = {
+                "summary": summary,
+                "title": group[0]['title'],
+                "category": group[0].get('category', 'general'), 
+                "article_count": len(group),
+                "image_url": next((a['image_url'] for a in group if a.get('image_url')), None),
+                "articles": [{"id": str(a['_id']), "title": a['title'], "url": a.get('url', '#'), "source": a.get('source', 'Online News')} for a in group],
+                "created_at": datetime.datetime.utcnow()
+            }
+            
+            res = db.clusters.insert_one(cluster_doc)
+            db.articles.update_many(
+                {"_id": {"$in": [a['_id'] for a in group]}}, 
+                {"$set": {"cluster_id": str(res.inserted_id)}}
+            )
+            clusters_created += 1
+
+        print(f"--- ✅ Formed {clusters_created} clusters. ---")
+        return clusters_created
+
+    except Exception as e:
+        print(f"❌ Clustering Error: {e}")
+        return 0
+# --- HYBRID SEARCH LOGIC ---
+async def on_demand_fetch(q: str):
     db = get_db()
     ingestor = NepaliIngestor(db)
-    ingestor.fetch_trending_nepal_news()
+    ingestor.fetch_and_process(query=q)
     perform_clustering_logic()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    import asyncio
-    # Wait 5 seconds for the AI Engine to warm up before starting the sync
-    await asyncio.sleep(5) 
-    
-    scheduler.add_job(trending_refresh_job, 'date') 
-    scheduler.add_job(trending_refresh_job, 'interval', hours=1)
+    def scheduled_job():
+        db = get_db()
+        ingestor = NepaliIngestor(db)
+        ingestor.fetch_trending_nepal_news()
+        perform_clustering_logic()
+    scheduler.add_job(scheduled_job, 'interval', minutes=60)
     scheduler.start()
     yield
     scheduler.shutdown()
 
-app = FastAPI(title="Lumina Nepali Portal", lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware, 
-    allow_origins=["*"], 
-    allow_methods=["*"], 
-    allow_headers=["*"]
-)
+app = FastAPI(title="Lumina Hybrid Portal", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 @app.get("/search")
-async def nepali_hybrid_search(
-    background_tasks: BackgroundTasks, 
-    q: str = Query(..., min_length=2)
-):
+async def hybrid_search(background_tasks: BackgroundTasks, q: str = Query(..., min_length=2)):
     db = get_db()
     ai = NepaliAIEngine()
+    
+    # 1. Phonetic Keyword Match
+    variants = generate_phonetic_variants(q)
+    pattern = "|".join([re.escape(v) for v in variants])
+    keyword_query = {"$or": [
+        {"title": {"$regex": pattern, "$options": "i"}},
+        {"summary": {"$regex": pattern, "$options": "i"}}
+    ]}
+    keyword_results = list(db.clusters.find(keyword_query).limit(10))
+
+    # 2. AI Vector Search
     query_vector = ai.get_embedding(q)
-    
-    pipeline = [
-        {
-            "$vectorSearch": {
-                "index": "vector_index", 
-                "path": "embedding",
-                "queryVector": query_vector,
-                "numCandidates": 50, 
-                "limit": 10
-            }
-        },
+    vector_pipeline = [
+        {"$vectorSearch": {
+            "index": "vector_index", "path": "embedding",
+            "queryVector": query_vector, "numCandidates": 50, "limit": 10
+        }},
         {"$addFields": {"score": {"$meta": "vectorSearchScore"}}},
-        {"$match": {"score": {"$gte": 0.60}}}, 
-        {"$project": {"embedding": 0}}
+        {"$match": {"score": {"$gte": 0.65}}}
     ]
-    
-    results = list(db.articles.aggregate(pipeline))
+    # Vector search runs on articles, then we find their parent clusters
+    article_results = list(db.articles.aggregate(vector_pipeline))
+    cluster_ids = [a.get("cluster_id") for a in article_results if a.get("cluster_id")]
+    vector_clusters = list(db.clusters.find({"_id": {"$in": [ObjectId(cid) for cid in set(cluster_ids)]}}))
 
-    if len(results) < 3:
-        background_tasks.add_task(on_demand_fetch_and_cluster, query_str=q)
-        if not results:
-            return {
-                "status": "ingesting",
-                "message": "तपाईंको खोजी अनुसार कुनै समाचार भेटिएन। हामी ताजा समाचार खोज्दैछौं...",
-                "results": []
-            }
+    # 3. Fusion & Deduplication
+    combined = {str(c["_id"]): c for c in (keyword_results + vector_clusters)}
+    final_results = list(combined.values())
+    for r in final_results: r["_id"] = str(r["_id"])
 
-    formatted = []
-    for res in results:
-        res["_id"] = str(res["_id"])
-        formatted.append(res)
-    return {"status": "success", "results": formatted}
+    # 4. Trigger Live Fetch if empty
+    if len(final_results) < 2:
+        background_tasks.add_task(on_demand_fetch, q)
+        if not final_results:
+            return {"status": "ingesting", "message": "समाचार खोज्दैछौं...", "results": []}
+
+    return {"status": "success", "results": final_results, "count": len(final_results)}
 
 @app.get("/feed")
 def get_nepali_feed(category: str = None):
     db = get_db()
-    query = {}
-    if category:
-        query = {"category": {"$regex": f"^{category}$", "$options": "i"}}
+    # Normalize category query to match ingestor map
+    query = {"category": category} if category else {}
+    clusters = list(db.clusters.find(query).sort("created_at", -1).limit(24))
     
-    clusters = list(db.clusters.find(query).sort("created_at", -1).limit(20))
     for c in clusters:
         c["_id"] = str(c["_id"])
+        
+        # FINAL FALLBACK: If summary is a placeholder or too short, 
+        # pull from the first associated article
+        if not c.get("summary") or len(c.get("summary", "")) < 50:
+            if c.get("articles"):
+                # Fetch the actual article content if cluster summary failed
+                first_article = db.articles.find_one({"_id": ObjectId(c["articles"][0]["id"])})
+                if first_article:
+                    c["summary"] = first_article.get("content", first_article["title"])[:300] + "..."
+                    
     return clusters
 
-@app.get("/admin/stats")
-async def get_ingestion_stats():
-    db = get_db()
-    twenty_four_hours_ago = datetime.datetime.utcnow() - timedelta(hours=24)
-    
-    pipeline = [
-        {"$match": {"created_at": {"$gte": twenty_four_hours_ago}}},
-        {"$sortByCount": "$category"}
-    ]
-    category_stats = list(db.articles.aggregate(pipeline))
-    unique_clusters = db.articles.distinct("cluster_id", {"cluster_id": {"$ne": None}})
-    total_recent = db.articles.count_documents({"created_at": {"$gte": twenty_four_hours_ago}})
-
-    return {
-        "total_articles_24h": total_recent,
-        "clusters_active": len(unique_clusters),
-        "breakdown": category_stats
-    }
-
 @app.post("/admin/refresh-trending")
-def manual_trending_refresh(background_tasks: BackgroundTasks):
-    background_tasks.add_task(trending_refresh_job)
-    return {"message": "Trending refresh started in background."}
-
-@app.post("/trigger-clustering")
-def manual_clustering():
-    perform_clustering_logic()
-    return {"message": "Clustering process finished."}
+def refresh(bt: BackgroundTasks):
+    def run():
+        ingestor = NepaliIngestor(get_db()); ingestor.fetch_trending_nepal_news(); perform_clustering_logic()
+    bt.add_task(run)
+    return {"message": "Started"}
 
 @app.delete("/admin/reset-database")
-async def reset_database(confirm: bool = Query(False)):
-    """
-    DANGER: This will delete all articles and clusters from the database.
-    Must pass ?confirm=true to execute.
-    """
-    if not confirm:
-        raise HTTPException(
-            status_code=400, 
-            detail="You must confirm deletion by setting the 'confirm' query parameter to true."
-        )
-
-    db = get_db()
-    
-    # Delete all documents from the two main collections
-    articles_res = db.articles.delete_many({})
-    clusters_res = db.clusters.delete_many({})
-    
-    return {
-        "status": "success",
-        "message": "Database cleared successfully.",
-        "deleted_counts": {
-            "articles": articles_res.deleted_count,
-            "clusters": clusters_res.deleted_count
-        }
-    }
+async def reset(confirm: bool = Query(False)):
+    if not confirm: return {"error": "Confirm required"}
+    db = get_db(); db.articles.delete_many({}); db.clusters.delete_many({})
+    return {"status": "Wiped"}
